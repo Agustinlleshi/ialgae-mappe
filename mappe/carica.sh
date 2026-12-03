@@ -14,7 +14,12 @@ for f in "$cartella"/*; do
   if [ "$DEST" = "r2" ]; then
     [ -n "${AWS_ACCESS_KEY_ID:-}" ] || { echo "Mancano i segreti R2 su GitHub"; exit 1; }
     aws configure set default.s3.multipart_chunksize 64MB; aws configure set default.s3.max_concurrent_requests 8
-    aws s3 cp "$f" "s3://$BUCKET/$n" --endpoint-url "$R2" --content-type "$tipo" --cache-control "$cache" --only-show-errors
+    # se la connessione cade (es. errore TLS) riprova fino a 5 volte
+    for t in 1 2 3 4 5; do
+      aws s3 cp "$f" "s3://$BUCKET/$n" --endpoint-url "$R2" --content-type "$tipo" --cache-control "$cache" --only-show-errors && break
+      [ "$t" = 5 ] && { echo "caricamento di $n non riuscito dopo 5 tentativi"; exit 1; }
+      echo "caricamento di $n interrotto (tentativo $t), riprovo tra 20 secondi"; sleep 20
+    done
   else
     gh release view "$PROVA_TAG" >/dev/null 2>&1 || gh release create "$PROVA_TAG" --prerelease --title "Mappe offline di prova" --notes "Solo per prove interne. Dati © OpenStreetMap contributors (ODbL)." || true
     gh release upload "$PROVA_TAG" "$f" --clobber
