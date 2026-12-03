@@ -1,0 +1,5 @@
+node_modules/
+*.osm.pbf
+*.strade
+*.cerca.tsv
+__pycache__/

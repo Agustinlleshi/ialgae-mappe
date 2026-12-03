@@ -1,0 +1,203 @@
+# iAlgae Maps · crea le mappe offline (mappa, ricerca e navigatore) e le carica online.
+# Cosa creare lo decide mappe/lavoro.json: si avvia a ogni modifica di quel file sul ramo main.
+name: iAlgae Maps - mappe offline
+on:
+  push:
+    branches: [main]
+    paths: ["mappe/lavoro.json", ".github/workflows/ialgae-mappe.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: { group: ialgae-mappe, cancel-in-progress: false }
+env:
+  BUCKET: ialgae-mappe
+  # R2 non accetta i nuovi controlli automatici di aws-cli sui caricamenti a pezzi
+  AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+  AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+  PROVA_TAG: mappe-prova
+
+jobs:
+  prepara:
+    runs-on: ubuntu-latest
+    outputs:
+      paesi: ${{ steps.l.outputs.paesi }}
+      continenti: ${{ steps.l.outputs.continenti }}
+      dest: ${{ steps.l.outputs.dest }}
+      planet: ${{ steps.p.outputs.planet }}
+      ver: ${{ steps.p.outputs.ver }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: l
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json
+          l = json.load(open("mappe/lavoro.json"))
+          paesi = l.get("paesi", [])
+          if paesi == "europa":
+              paesi = [p[0] for p in json.load(open("mappe/paesi.json")) if p[1] == "eu"]
+          print("paesi=" + json.dumps(paesi))
+          print("continenti=" + json.dumps(l.get("continenti", [])))
+          print("dest=" + l.get("destinazione", "prova"))
+          EOF
+      - name: Cerca il mondo Protomaps più recente
+        id: p
+        run: |
+          for i in $(seq 0 10); do
+            d=$(date -u -d "-$i day" +%Y%m%d)
+            if curl -sfI "https://build.protomaps.com/$d.pmtiles" >/dev/null; then
+              echo "planet=https://build.protomaps.com/$d.pmtiles" >> "$GITHUB_OUTPUT"
+              echo "ver=${d:0:4}-${d:4:2}-${d:6:2}" >> "$GITHUB_OUTPUT"; echo "trovato $d"; exit 0
+            fi
+          done
+          echo "Nessun mondo Protomaps trovato"; exit 1
+      - name: Prova veloce degli script
+        run: |
+          pip install --quiet osmium numpy scipy
+          cd mappe && python3 crea_osm.py && python3 strade.py griglia.osm.pbf /tmp/g.strade && python3 cerca.py griglia.osm.pbf /tmp/g.tsv && grep -q "Farmacia Centrale" /tmp/g.tsv
+
+  paese:
+    needs: prepara
+    if: needs.prepara.outputs.paesi != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        cod: ${{ fromJson(needs.prepara.outputs.paesi) }}
+    env:
+      COD: ${{ matrix.cod }}
+      PLANET: ${{ needs.prepara.outputs.planet }}
+      VER: ${{ needs.prepara.outputs.ver }}
+      DEST: ${{ needs.prepara.outputs.dest }}
+      GH_TOKEN: ${{ github.token }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      R2_ID: ${{ secrets.R2_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fa spazio sul disco
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost; df -h / | tail -1
+      - name: Strumenti
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool >/dev/null
+          pip install --quiet osmium numpy scipy
+          gh release download -R protomaps/go-pmtiles -p '*Linux_x86_64.tar.gz' -O /tmp/pm.tgz && tar -xzf /tmp/pm.tgz -C /tmp && sudo mv /tmp/pmtiles /usr/local/bin/ && pmtiles version
+          curl -sfL --retry 10 --retry-delay 45 --retry-all-errors --connect-timeout 30 -o /tmp/indice.json https://download.geofabrik.de/index-v1.json
+      - name: Zona
+        run: |
+          ID=$(python3 -c "import sys;c=sys.argv[1];print({'it':'italia','al':'albania'}.get(c,c))" "$COD")
+          echo "ID=$ID" >> "$GITHUB_ENV"
+          python3 mappe/regione.py /tmp/indice.json mappe/paesi.json "$COD" /tmp/zona.geojson | tee /tmp/zona.json
+          echo "PBF=$(python3 -c "import json;print(json.load(open('/tmp/zona.json'))['pbf'] or '')")" >> "$GITHUB_ENV"
+          mkdir -p out meta
+      - name: Mappa (ritaglio dal mondo Protomaps)
+        run: pmtiles extract "$PLANET" "out/$ID.pmtiles" --region=/tmp/zona.geojson --maxzoom=14 --download-threads=16 && ls -la out
+      - name: Dati OpenStreetMap
+        if: env.PBF != ''
+        timeout-minutes: 60
+        run: |
+          # se il download si blocca (meno di 200 KB/s per 2 minuti) riparte da dove era arrivato
+          for i in 1 2 3 4 5 6; do
+            curl -sfL -C - --speed-limit 200000 --speed-time 120 --connect-timeout 30 -o /tmp/zona.osm.pbf "$PBF" && break
+            echo "download interrotto (giro $i), riprovo tra 30 secondi"; sleep 30
+          done
+          ls -la /tmp/zona.osm.pbf
+      - name: Navigatore offline
+        if: env.PBF != ''
+        run: |
+          osmium tags-filter /tmp/zona.osm.pbf w/highway -o /tmp/strade.osm.pbf --overwrite
+          /usr/bin/time -v python3 mappe/strade.py /tmp/strade.osm.pbf "out/$ID.strade" 2>&1 | grep -E "strade|nodi|componenti|Maximum resident|Elapsed" || true
+          test -s "out/$ID.strade"
+      - name: Ricerca offline
+        if: env.PBF != ''
+        run: |
+          osmium tags-filter /tmp/zona.osm.pbf nwr/place w/highway nwr/amenity nwr/shop nwr/tourism nwr/historic nwr/leisure \
+            nwr/railway=station,halt nwr/aeroway=aerodrome,terminal nwr/natural=peak,beach,cave_entrance nwr/office=government \
+            nwr/healthcare nwr/addr:housenumber -o /tmp/cerca.osm.pbf --overwrite
+          python3 mappe/cerca.py /tmp/cerca.osm.pbf "out/$ID.cerca.tsv"
+          test -s "out/$ID.cerca.tsv"
+      - name: Scheda del catalogo
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          i = os.environ["ID"]; f = lambda e: os.path.exists(f"out/{i}{e}")
+          json.dump({"id": i, "byte": os.path.getsize(f"out/{i}.pmtiles"), "ver": os.environ["VER"],
+                     "cerca": f(".cerca.tsv"), "strade": f(".strade"), "schema": "protomaps"}, open(f"meta/{i}.json", "w"))
+          EOF
+          cat meta/*.json && cp meta/*.json "out/$ID.meta.json"
+      - name: Carica
+        run: bash mappe/carica.sh out
+
+  continente:
+    needs: prepara
+    if: needs.prepara.outputs.continenti != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        cod: ${{ fromJson(needs.prepara.outputs.continenti) }}
+    env:
+      COD: ${{ matrix.cod }}
+      PLANET: ${{ needs.prepara.outputs.planet }}
+      VER: ${{ needs.prepara.outputs.ver }}
+      DEST: ${{ needs.prepara.outputs.dest }}
+      GH_TOKEN: ${{ github.token }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      R2_ID: ${{ secrets.R2_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fa spazio sul disco
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost /usr/local/lib/node_modules; sudo docker image prune -af >/dev/null 2>&1 || true; df -h / | tail -1
+      - name: Strumenti
+        run: |
+          gh release download -R protomaps/go-pmtiles -p '*Linux_x86_64.tar.gz' -O /tmp/pm.tgz && tar -xzf /tmp/pm.tgz -C /tmp && sudo mv /tmp/pmtiles /usr/local/bin/
+          curl -sfL --retry 10 --retry-delay 45 --retry-all-errors --connect-timeout 30 -o /tmp/indice.json https://download.geofabrik.de/index-v1.json
+          python3 mappe/regione.py /tmp/indice.json mappe/paesi.json "$COD" /tmp/zona.geojson
+          mkdir -p out meta; echo "ID=$COD" >> "$GITHUB_ENV"
+      - name: Mappa del continente
+        run: pmtiles extract "$PLANET" "out/$COD.pmtiles" --region=/tmp/zona.geojson --maxzoom=14 --download-threads=16 && ls -la out && df -h / | tail -1
+      - name: Scheda del catalogo
+        run: |
+          python3 -c "import json,os;i=os.environ['ID'];json.dump({'id':i,'byte':os.path.getsize(f'out/{i}.pmtiles'),'ver':os.environ['VER'],'cerca':False,'strade':False,'schema':'protomaps'},open(f'out/{i}.meta.json','w'))"
+      - name: Carica
+        run: bash mappe/carica.sh out
+
+  catalogo:
+    needs: [prepara, paese, continente]
+    if: always() && needs.prepara.result == 'success'
+    runs-on: ubuntu-latest
+    env:
+      DEST: ${{ needs.prepara.outputs.dest }}
+      GH_TOKEN: ${{ github.token }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      R2_ID: ${{ secrets.R2_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Schede delle mappe già caricate
+        run: |
+          mkdir -p meta; source mappe/r2env.sh
+          if [ "$DEST" = "r2" ]; then aws s3 cp "s3://$BUCKET/" meta/ --recursive --exclude "*" --include "*.meta.json" --endpoint-url "$R2" --only-show-errors
+          else gh release download "$PROVA_TAG" -p '*.meta.json' -D meta || true; fi
+          ls meta
+      - name: Simboli e caratteri (base.json)
+        run: |
+          cd mappe && npm install --silent && mkdir -p /tmp/assets && cd /tmp/assets
+          R=https://raw.githubusercontent.com/protomaps/basemaps-assets/main
+          for s in light dark; do for r in "" "@2x"; do for e in json png; do curl -sf -o "sprite_$s$r.$e" "$R/sprites/v4/$s$r.$e"; done; done; done
+          for f in "Noto Sans Regular" "Noto Sans Medium" "Noto Sans Italic"; do mkdir -p "$f"; for i in $(seq 0 32); do a=$((i*256)); curl -sf -o "$f/$a-$((a+255)).pbf" "$R/fonts/${f// /%20}/$a-$((a+255)).pbf" || true; done; done
+          cd "$GITHUB_WORKSPACE" && mkdir -p out && node mappe/base.js /tmp/assets out/base.json
+      - name: Catalogo
+        run: |
+          source mappe/r2env.sh
+          if [ "$DEST" = "r2" ]; then aws s3 cp "s3://$BUCKET/catalogo.json" /tmp/vecchio.json --endpoint-url "$R2" || echo '{}' > /tmp/vecchio.json
+          else gh release download "$PROVA_TAG" -p catalogo.json -O /tmp/vecchio.json || echo '{}' > /tmp/vecchio.json; fi
+          python3 mappe/catalogo.py /tmp/vecchio.json meta out/catalogo.json && cat out/catalogo.json
+      - name: Carica
+        run: bash mappe/carica.sh out
