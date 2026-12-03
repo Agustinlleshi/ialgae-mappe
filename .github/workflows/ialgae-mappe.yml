@@ -39,6 +39,22 @@ jobs:
           print("continenti=" + json.dumps(l.get("continenti", [])))
           print("dest=" + l.get("destinazione", "prova"))
           EOF
+      - name: Prova di R2 (prima di lavorare per ore)
+        if: steps.l.outputs.dest == 'r2'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ID: ${{ secrets.R2_ACCOUNT_ID }}
+        run: |
+          source mappe/r2env.sh
+          echo "ID account: $(printf '%s' "$ID" | wc -c) caratteri, $(printf '%s' "$ID" | grep -qE '^[0-9a-f]{32}$' && echo 'forma giusta (32 lettere/numeri)' || echo 'FORMA SBAGLIATA: devono essere 32 lettere a-f e numeri')"
+          echo "chiave di accesso: $(printf '%s' "$AWS_ACCESS_KEY_ID" | wc -c) caratteri (di solito 32)"
+          echo "--- connessione a r2.cloudflarestorage.com (generale):"
+          curl -s -o /dev/null -w "%{http_code}\n" https://r2.cloudflarestorage.com/ || true
+          echo "--- connessione all'indirizzo del nostro account:"
+          curl -s -o /dev/null -w "%{http_code}\n" "$R2/" || echo "TLS rifiutato dall'indirizzo dell'account"
+          aws s3 ls "s3://$BUCKET/catalogo.json" --endpoint-url "$R2" && echo "R2 OK" || { echo "R2 non risponde: mi fermo subito (niente ore perse)"; exit 1; }
       - name: Cerca il mondo Protomaps più recente
         id: p
         run: |
